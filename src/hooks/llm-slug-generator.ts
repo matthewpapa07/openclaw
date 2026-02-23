@@ -10,11 +10,14 @@ import {
   resolveAgentWorkspaceDir,
   resolveAgentDir,
 } from "../agents/agent-scope.js";
+import { DEFAULT_MODEL, DEFAULT_PROVIDER } from "../agents/defaults.js";
+import { resolveApiKeyForProvider } from "../agents/model-auth.js";
+import { resolveConfiguredModelRef } from "../agents/model-selection.js";
 import { runEmbeddedPiAgent } from "../agents/pi-embedded.js";
 import type { OpenClawConfig } from "../config/config.js";
 import { createSubsystemLogger } from "../logging/subsystem.js";
 
-const log = createSubsystemLogger("llm-slug-generator");
+const log = createSubsystemLogger("hooks/llm-slug-generator");
 
 /**
  * Generate a short 1-2 word filename slug from session content using LLM
@@ -41,6 +44,31 @@ ${params.sessionContent.slice(0, 2000)}
 
 Reply with ONLY the slug, nothing else. Examples: "vendor-pitch", "api-design", "bug-fix"`;
 
+    const slugModelRef = resolveConfiguredModelRef({
+      cfg: params.cfg,
+      defaultProvider: DEFAULT_PROVIDER,
+      defaultModel: DEFAULT_MODEL,
+    });
+
+    // Preflight auth to avoid noisy lane errors from ephemeral slug sessions.
+    try {
+      await resolveApiKeyForProvider({
+        provider: slugModelRef.provider,
+        cfg: params.cfg,
+        agentDir,
+      });
+    } catch (authErr) {
+      const authMsg = authErr instanceof Error ? authErr.message : String(authErr);
+      if (authMsg.includes("No API key found for provider")) {
+        log.debug("Skipping LLM slug generation (provider auth missing)", {
+          provider: slugModelRef.provider,
+          model: slugModelRef.model,
+        });
+        return null;
+      }
+      throw authErr;
+    }
+
     const result = await runEmbeddedPiAgent({
       sessionId: `slug-generator-${Date.now()}`,
       sessionKey: "temp:slug-generator",
@@ -50,6 +78,8 @@ Reply with ONLY the slug, nothing else. Examples: "vendor-pitch", "api-design", 
       agentDir,
       config: params.cfg,
       prompt,
+      provider: slugModelRef.provider,
+      model: slugModelRef.model,
       timeoutMs: 15_000, // 15 second timeout
       runId: `slug-gen-${Date.now()}`,
     });
@@ -73,8 +103,12 @@ Reply with ONLY the slug, nothing else. Examples: "vendor-pitch", "api-design", 
 
     return null;
   } catch (err) {
-    const message = err instanceof Error ? (err.stack ?? err.message) : String(err);
-    log.error(`Failed to generate slug: ${message}`);
+    const errorMessage = err instanceof Error ? err.message : String(err);
+    if (errorMessage.includes("No API key found for provider")) {
+      log.debug("Skipping LLM slug generation due provider auth error");
+      return null;
+    }
+    log.warn("LLM slug generation failed", { error: errorMessage });
     return null;
   } finally {
     // Clean up temporary session file

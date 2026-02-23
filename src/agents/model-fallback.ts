@@ -1,4 +1,5 @@
 import type { OpenClawConfig } from "../config/config.js";
+import { retryAsync } from "../infra/retry.js";
 import {
   ensureAuthProfileStore,
   getSoonestCooldownExpiry,
@@ -11,6 +12,7 @@ import {
   coerceToFailoverError,
   describeFailoverError,
   isFailoverError,
+  resolveFailoverReasonFromError,
   isTimeoutError,
 } from "./failover-error.js";
 import {
@@ -38,6 +40,11 @@ type FallbackAttempt = {
   code?: string;
 };
 
+const RATE_LIMIT_RETRY_ATTEMPTS = 4;
+const RATE_LIMIT_RETRY_MIN_DELAY_MS = 5_000;
+const RATE_LIMIT_RETRY_MAX_DELAY_MS = 60_000;
+const RATE_LIMIT_RETRY_JITTER = 0.15;
+
 /**
  * Fallback abort check. Only treats explicit AbortError names as user aborts.
  * Message-based checks (e.g., "aborted") can mask timeouts and skip fallback.
@@ -55,6 +62,66 @@ function isFallbackAbortError(err: unknown): boolean {
 
 function shouldRethrowAbort(err: unknown): boolean {
   return isFallbackAbortError(err) && !isTimeoutError(err);
+}
+
+function toPositiveFiniteNumber(value: unknown): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+    return undefined;
+  }
+  return value;
+}
+
+function parseRetryAfterHeaderToMs(value: unknown): number | undefined {
+  if (typeof value !== "string") {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+  const numeric = Number(trimmed);
+  if (Number.isFinite(numeric) && numeric > 0) {
+    return Math.round(numeric * 1000);
+  }
+  const dateMs = Date.parse(trimmed);
+  if (!Number.isFinite(dateMs)) {
+    return undefined;
+  }
+  const delta = dateMs - Date.now();
+  return delta > 0 ? delta : undefined;
+}
+
+function resolveRetryAfterMs(err: unknown): number | undefined {
+  if (!err || typeof err !== "object") {
+    return undefined;
+  }
+  const directMs = toPositiveFiniteNumber((err as { retryAfterMs?: unknown }).retryAfterMs);
+  if (directMs !== undefined) {
+    return directMs;
+  }
+
+  const retryAfterSeconds = toPositiveFiniteNumber((err as { retryAfter?: unknown }).retryAfter);
+  if (retryAfterSeconds !== undefined) {
+    return Math.round(retryAfterSeconds * 1000);
+  }
+
+  const headerValue = (err as { headers?: { get?: (name: string) => unknown } }).headers?.get?.(
+    "Retry-After",
+  );
+  const fromHeaders = parseRetryAfterHeaderToMs(headerValue);
+  if (fromHeaders !== undefined) {
+    return fromHeaders;
+  }
+
+  const responseHeaderValue = (
+    err as { response?: { headers?: { get?: (name: string) => unknown } } }
+  ).response?.headers?.get?.("Retry-After");
+  const fromResponseHeaders = parseRetryAfterHeaderToMs(responseHeaderValue);
+  if (fromResponseHeaders !== undefined) {
+    return fromResponseHeaders;
+  }
+
+  return undefined;
 }
 
 function createModelCandidateCollector(allowlist: Set<string> | null | undefined): {
@@ -365,7 +432,17 @@ export async function runWithModelFallback<T>(params: {
       }
     }
     try {
-      const result = await params.run(candidate.provider, candidate.model);
+      const result = await retryAsync(
+        async () => await params.run(candidate.provider, candidate.model),
+        {
+          attempts: RATE_LIMIT_RETRY_ATTEMPTS,
+          minDelayMs: RATE_LIMIT_RETRY_MIN_DELAY_MS,
+          maxDelayMs: RATE_LIMIT_RETRY_MAX_DELAY_MS,
+          jitter: RATE_LIMIT_RETRY_JITTER,
+          shouldRetry: (err) => resolveFailoverReasonFromError(err) === "rate_limit",
+          retryAfterMs: resolveRetryAfterMs,
+        },
+      );
       return {
         result,
         provider: candidate.provider,

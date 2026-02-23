@@ -146,6 +146,75 @@ describe("runWithModelFallback", () => {
     });
   });
 
+  it("retries on rate-limit errors before failing over", async () => {
+    vi.useFakeTimers();
+    try {
+      const cfg = makeCfg();
+      const run = vi
+        .fn()
+        .mockRejectedValueOnce(
+          Object.assign(new Error("rate limited"), { status: 429, retryAfterMs: 1 }),
+        )
+        .mockRejectedValueOnce(
+          Object.assign(new Error("rate limited"), { status: 429, retryAfterMs: 1 }),
+        )
+        .mockResolvedValueOnce("ok");
+
+      const pending = runWithModelFallback({
+        cfg,
+        provider: "openai",
+        model: "gpt-4.1-mini",
+        run,
+      });
+      await vi.runAllTimersAsync();
+      const result = await pending;
+
+      expect(result.result).toBe("ok");
+      expect(run).toHaveBeenCalledTimes(3);
+      expect(run.mock.calls).toEqual([
+        ["openai", "gpt-4.1-mini"],
+        ["openai", "gpt-4.1-mini"],
+        ["openai", "gpt-4.1-mini"],
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("falls back after exhausting rate-limit retries", async () => {
+    vi.useFakeTimers();
+    try {
+      const cfg = makeCfg();
+      const run = vi.fn().mockImplementation(async (provider, model) => {
+        if (provider === "openai" && model === "gpt-4.1-mini") {
+          throw Object.assign(new Error("rate limited"), { status: 429, retryAfterMs: 1 });
+        }
+        if (provider === "anthropic" && model === "claude-haiku-3-5") {
+          return "ok";
+        }
+        throw new Error(`unexpected fallback candidate: ${provider}/${model}`);
+      });
+
+      const pending = runWithModelFallback({
+        cfg,
+        provider: "openai",
+        model: "gpt-4.1-mini",
+        run,
+      });
+      await vi.runAllTimersAsync();
+      const result = await pending;
+
+      expect(result.result).toBe("ok");
+      expect(run.mock.calls.at(-1)).toEqual(["anthropic", "claude-haiku-3-5"]);
+      const primaryAttempts = run.mock.calls.filter(
+        ([provider, model]) => provider === "openai" && model === "gpt-4.1-mini",
+      ).length;
+      expect(primaryAttempts).toBeGreaterThan(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("falls back directly to configured primary when an override model fails", async () => {
     const cfg = makeCfg({
       agents: {
